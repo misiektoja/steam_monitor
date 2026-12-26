@@ -406,6 +406,31 @@ def test_a_level_alert_without_xp_has_no_empty_line(tmp_path, monkeypatch, capsy
         assert not structural_diff(alert["body"], alert["body_html"])
 
 
+# One batched alert samples both directions in Steam ID order, while the local output keeps every friend
+def test_large_friend_change_keeps_full_logs_and_bounds_both_bodies(tmp_path, monkeypatch, capsys):
+    before = [str(76561198000000000 + i) for i in range(7)]
+    after = [str(76561198000000100 + i) for i in range(6)]
+    alerts = capture_alerts(tmp_path, monkeypatch, [cycle(friends=before)] * 2 + [cycle(friends=reversed(after))])
+    output = capsys.readouterr().out
+    alert, = [item for item in alerts if item["type"] == "friends"]
+    body = alert["body"]
+    assert "7 total, 2 omitted" in body and "6 total, 1 omitted" in body
+    for ids in (before, after):
+        assert all(sid in output for sid in ids)
+        assert [sid for sid in ids if sid in body] == ids[:5]
+        assert body.index(ids[0]) < body.index(ids[4])
+    assert not structural_diff(body, alert["body_html"])
+
+
+# The level and XP flags govern one notification even when both counters move in the same check
+def test_level_and_xp_share_one_alert(tmp_path, monkeypatch):
+    alerts = capture_alerts(tmp_path, monkeypatch, [cycle(), cycle(), cycle(level=43, xp=5400)])
+    alert, = [item for item in alerts if item["type"] == "level_xp"]
+    assert "level increased from 42 to 43" in alert["body"]
+    assert "total XP increased from 5000 to 5400" in alert["body"]
+    assert not structural_diff(alert["body"], alert["body_html"])
+
+
 # Writes the captured alerts as JSON when PREVIEW_ALERTS_JSON names a destination, so a preview tool can render them
 @pytest.mark.skipif(not os.environ.get("PREVIEW_ALERTS_JSON"), reason="set PREVIEW_ALERTS_JSON to dump the alerts")
 def test_dump_the_alerts_for_a_preview(scenario_alerts):
