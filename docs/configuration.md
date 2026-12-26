@@ -69,13 +69,13 @@ steam_monitor 76561201960287930
 <a id="restart-change-reporting"></a>
 ## Restart Change Reporting
 
-With games library tracking enabled, games added or removed while the tool was stopped are reported at the first successful check after it starts. To start from the current library without reporting them, set:
+By default, the tool reports changes to the display name and any other details you track (Steam level, total XP, friends and games) after a restart. To skip these reports, set `REPORT_CHANGES_AFTER_RESTART` to `False`.
 
 ```ini
 REPORT_CHANGES_AFTER_RESTART = False
 ```
 
-Or add `--no-restart-changes` for one run. Later changes still report. The default is `True`, also for configuration files written before this setting existed. See [Games Library After a Restart](usage.md#games-library-after-a-restart) for what the report contains.
+Or add `--no-restart-changes` for one run. The first successful check of each value updates the snapshot without a log entry, CSV row or alert for the change. Later changes still report. The default is `True`, even with older configuration files. See [Changes After a Restart](usage.md#changes-after-a-restart).
 
 <a id="smtp-settings"></a>
 ## SMTP Settings

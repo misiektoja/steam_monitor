@@ -135,7 +135,7 @@ The tool automatically saves its output to `steam_monitor_<user_steam_id/file_su
 
 Set `ASCII_LOG_SEPARATORS` to `"Auto"` (default) to use ASCII separator-only lines on Windows, `"On"` to use them on every operating system or `"Off"` to preserve Unicode separators in logs everywhere. Terminal separators stay Unicode. Log files and all other logged text remain UTF-8.
 
-The tool also saves the timestamp and last status (after every change) to the `steam_<steam64_id>_last_status.json` file, so the last status is available after the restart of the tool. See [Status File](#status-file) to keep it somewhere else. When games library tracking is enabled, a snapshot of the library (game count, app IDs and the titles seen so far) is saved to `steam_<steam64_id>_games.json` after every successful check and only changes are reported. See [Games Library After a Restart](#games-library-after-a-restart).
+The tool saves the last status and its timestamp after every change. See [Status File](#status-file) to change its location. It keeps separate snapshots for [profile and games library changes](#changes-after-a-restart).
 
 To track when the user's **Steam level and total XP** changes:
 - set `STEAM_LEVEL_XP_CHECK` to `True`
@@ -151,16 +151,25 @@ To track changes in the user's **games library** (game count and added/removed g
 
 Added and removed games are reported by title with the app ID after it, for example `Dota 2 (570)`. Titles come from one snapshot taken at startup plus a lookup limited to the games that actually changed, so the regular checks stay small. A title the lookup cannot resolve is reported as the bare app ID.
 
-Email and webhook alerts list at most five added and five removed games. When an alert leaves games out, it gives the total and the number omitted. The log always lists every changed game.
+Level and XP changes from the same check share one alert per channel. Email and webhook alerts for friends and games each list up to five additions and five removals. If an alert leaves entries out, it gives the total and the number omitted. The log lists every change.
 
 The user's **display (persona) name** is tracked automatically with no extra configuration. Whenever it changes, the tool logs the old and new name and (when a profile CSV is configured) records a `name_change` row. To also receive an email on such changes use `--notify-name-change` (see [Email Notifications](#email-notifications)).
 
 <a id="games-library-after-a-restart"></a>
-### Games Library After a Restart
+### Changes After a Restart
 
-At the first successful check after a start, the tool compares the library with the saved snapshot and reports the net difference: games added or removed while it was stopped. The exact change time is unknown, so the report says so and shows when the snapshot was saved if that is known. A failed check keeps the snapshot for the next one. Without a readable snapshot, the first check starts a fresh baseline. Only the games library is compared this way.
+The first successful check of each value reports the net difference from the saved snapshot. If one friend left and another joined, you see both changes even though the count stayed the same. The report gives the previous check or save time when available. The exact change time is unknown.
 
-To skip this report, use `--no-restart-changes` or set `REPORT_CHANGES_AFTER_RESTART = False` (see [Restart Change Reporting](configuration.md#restart-change-reporting)). Later changes still report.
+With no valid snapshot, the first successful check just saves the current values. Each check can succeed independently. If Steam hides the friends list, the tool can still update the level and compare friends against the saved list when it becomes available again.
+
+To skip these reports, use `--no-restart-changes` or set `REPORT_CHANGES_AFTER_RESTART = False` (see [Restart Change Reporting](configuration.md#restart-change-reporting)). Later changes still report.
+
+The tool updates two separate snapshots in the current directory after successful checks.
+
+- `steam_<steam64_id>_profile.json` stores the Steam64 ID, display name and check times, plus the level, total XP and **friends' Steam IDs** when tracked. It is written even when only the display name is tracked. An interrupted write leaves the previous file intact.
+- `steam_<steam64_id>_games.json` stores the game count, app IDs and known titles when games library tracking is enabled.
+
+Keep the directory private, especially on Windows where files inherit its permissions. Turning off friends tracking leaves previously saved IDs in the profile snapshot. To clear it, stop the tool and delete the profile JSON file. The next run starts fresh for all profile values. The games snapshot, log and CSV files are unaffected.
 
 <a id="terminal-output"></a>
 ## Terminal Output
@@ -335,7 +344,7 @@ If you want to save **profile-related changes** (Steam level changes, total XP c
 steam_monitor <steam_target> --profile-csv-file steam_user_id_profile.csv
 ```
 
-Each row contains a timestamp, event type and associated values (for example: old/new Steam level or XP, friends count delta or one friend per row for added/removed friends, when available).
+The profile CSV keeps its eight columns (`Date`, `Event`, `OldValue`, `NewValue`, `Delta`, `FriendSteamID`, `FriendPersona`, `FriendRealName`). Level and XP changes get separate rows, as does each added or removed friend, even with alerts switched off.
 
 `Date` is when the tool observed the change. For a change found after a restart, that is the time of the first successful check. A games library change is one `games_library_change` row with the old and new counts. A swap that keeps the count has a delta of 0.
 

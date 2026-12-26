@@ -218,8 +218,8 @@ GAMES_LIBRARY_CHECK = False
 # Requires GAMES_LIBRARY_CHECK to be enabled; can also be enabled via the --notify-games flag
 GAMES_LIBRARY_NOTIFICATION = False
 
-# Whether to report games library changes made while the tool was stopped, at the first successful check
-# False starts from the current library without reporting them. Later changes still report normally
+# Report profile and games library changes since the last run at each field's first successful check
+# False starts from the current values without reporting them. Later changes still report normally
 # Can also be disabled for the current run with the --no-restart-changes flag
 REPORT_CHANGES_AFTER_RESTART = True
 
@@ -3614,6 +3614,276 @@ def steam_friend_line_html(persona, realname, steamid):
     return f"- {steam_user_html(persona or steamid, steamid)} [{html_text(steamid)}]"
 
 
+# A missing counter is unknown. Only a genuine zero should reset its baseline
+def profile_counter(value):
+    if isinstance(value, str) and re.fullmatch(r"[0-9]{1,20}", value):
+        value = int(value)
+    return value if type(value) is int and 0 <= value < 2 ** 64 else None
+
+
+# Record one detail even when delivery is off, using the detection time before any friend lookups
+def record_profile_change(csv_file, observed_at, event, **values):
+    if csv_file:
+        try:
+            write_profile_csv_entry(csv_file, date=datetime.fromtimestamp(observed_at), event=event, **values)
+        except Exception as exc:
+            print_recovery_error(exc, context="file.unwritable")
+
+
+# Send at most one alert per changed group without letting a delivery failure block other groups
+def send_profile_alert(group, email_enabled, subject, lines, lines_html, observed_at, image_url):
+    if email_enabled or webhook_event_enabled(group):
+        timestamp = "Timestamp: " + get_date_from_ts(observed_at)
+        body = "\n".join(lines) + nl_ch + nl_ch + timestamp
+        body_html = html_email_body("<br>".join(lines_html) + "<br><br>" + timestamp)
+        try:
+            send_notification_channels(group, subject, body, body_html, email_enabled=email_enabled, image_url=image_url)
+        except Exception as exc:
+            print_recovery_error(exc, context="runtime", detail="Cannot deliver the profile notification")
+    print_cur_ts("Timestamp:\t\t\t", observed_at)
+
+
+# Level and total XP share delivery settings, but keep their separate log and CSV events
+def report_level_xp(steamid, username, changes, current_xp, previous_times, observed_at, csv_file, image_url):
+    lines, lines_html = [], []
+    subjects = []
+    for key, label, event in (("level", "level", "steam_level_change"), ("total_xp", "total XP", "total_xp_change")):
+        if key not in changes:
+            continue
+        old, new = changes[key]
+        delta = new - old
+        direction = "increased" if delta > 0 else "decreased"
+        subjects.append(f"{label} changed to {new}")
+        lines.append(f"Steam user {username} {label} {direction} from {old} to {new} (delta {delta})")
+        lines_html.append(f"Steam user {steam_user_html(username, steamid)} {label} <b>{direction}</b> from <b>{old}</b> to <b>{new}</b> (delta <b>{delta}</b>)")
+        print(lines[-1])
+        # When both counters have the same saved time, one comparison note covers both
+        if key != "level" or previous_times.get("level") != previous_times.get("total_xp"):
+            add_restart_context(lines, lines_html, previous_times.get(key), observed_at)
+        record_profile_change(csv_file, observed_at, event, old_value=old, new_value=new, delta=delta)
+
+    if "total_xp" not in changes and current_xp is not None:
+        lines.append(f"Total XP after level change: {current_xp}")
+        lines_html.append(f"Total XP after level change: <b>{current_xp}</b>")
+    subject = f"Steam user {username} " + ", ".join(subjects)
+    send_profile_alert("level_xp", STEAM_LEVEL_XP_NOTIFICATION, subject, lines, lines_html, observed_at, image_url)
+
+
+# Look up optional names in Steam's 100-ID batches. A missing summary still leaves a useful ID
+def friend_summaries(s_api, ids):
+    summaries = {}
+    for i in range(0, len(ids), 100):
+        try:
+            response = s_api.call("ISteamUser.GetPlayerSummaries", steamids=",".join(ids[i:i + 100]))
+            for player in response["response"]["players"]:
+                if isinstance(player, dict) and isinstance(player.get("steamid"), str):
+                    summaries[player["steamid"]] = player
+        except Exception as exc:
+            debug_swallowed_exception("Fetching friend details (ISteamUser.GetPlayerSummaries)", exc)
+    return summaries
+
+
+# Keep every friend in the log and CSV, sampling additions and removals separately for the single alert
+def report_friend_changes(s_api, steamid, username, previous, current, previous_at, observed_at, csv_file, image_url):
+    old_count, new_count = len(previous), len(current)
+    delta = new_count - old_count
+    if delta:
+        summary = f"friends count changed from {old_count} to {new_count} (delta {delta})"
+        summary_html = f"friends count changed from <b>{old_count}</b> to <b>{new_count}</b> (delta <b>{delta}</b>)"
+    else:
+        summary = f"friends list changed (same count: {new_count})"
+        summary_html = f"friends list changed (same count: <b>{new_count}</b>)"
+    lines = [f"Steam user {username} {summary}"]
+    lines_html = [f"Steam user {steam_user_html(username, steamid)} {summary_html}"]
+    print(lines[0])
+    add_restart_context(lines, lines_html, previous_at, observed_at)
+    record_profile_change(csv_file, observed_at, "friends_count_change", old_value=old_count, new_value=new_count, delta=delta)
+
+    for label, event, ids in (("New friends added", "friend_added", sorted(current - previous)), ("Friends removed", "friend_removed", sorted(previous - current))):
+        if not ids:
+            continue
+        print(label + ":")
+        shown, omitted = bounded_change_details(ids)
+        counts = f" ({len(ids)} total, {omitted} omitted)" if omitted else ""
+        lines.append(f"\n{label}:{counts}")
+        lines_html.append(f"<br><b>{label}:</b>{counts}")
+        summaries = friend_summaries(s_api, ids)
+        for sid in ids:
+            player = summaries.get(sid, {})
+            persona = sanitize_untrusted_text(player.get("personaname") or "")
+            real = sanitize_untrusted_text(player.get("realname") or "")
+            record_profile_change(csv_file, observed_at, event, friend_steamid=sid, friend_persona=persona, friend_realname=real)
+            persona = persona or sid
+            detail = f"- {persona} ({real}) [{sid}]" if real else f"- {persona} [{sid}]"
+            print(detail)
+            if sid in shown:
+                lines.append(detail)
+                lines_html.append(steam_friend_line_html(persona, real, sid))
+
+    subject = f"Steam user {username} friends list changed (now {new_count})"
+    send_profile_alert("friends", FRIENDS_NOTIFICATION, subject, lines, lines_html, observed_at, image_url)
+
+
+# An incomplete list is not an empty list. Discard the whole reading if even one ID is missing
+def profile_friend_ids(ids):
+    if not isinstance(ids, list) or not all(isinstance(sid, str) and re.fullmatch(r"[1-9][0-9]{16}", sid) for sid in ids):
+        return None
+    return sorted(set(ids))
+
+
+# Use the same requests for the startup summary and later checks. Missing values stay unknown
+def fetch_profile_values(s_api, steamid, username, startup=False):
+    values = {}
+    if username:
+        values["persona_name"] = username
+    if STEAM_LEVEL_XP_CHECK:
+        try:
+            level = s_api.call("IPlayerService.GetSteamLevel", steamid=steamid)
+            values["level"] = profile_counter(level["response"].get("player_level"))
+        except Exception as exc:
+            debug_swallowed_exception("Fetching the Steam level (IPlayerService.GetSteamLevel)", exc)
+        if startup:
+            level = values.get("level")
+            print(f"\nSteam level:\t\t\t{level if level is not None else 'n/a'}")
+
+        try:
+            badges = s_api.call("IPlayerService.GetBadges", steamid=steamid)["response"]
+            xp = profile_counter(badges.get("player_xp"))
+            values["total_xp"] = xp
+            if startup:
+                print(f"Badges earned:\t\t\t{len(badges.get('badges', []))}")
+                print(f"Total XP:\t\t\t{xp if xp is not None else 'n/a'}")
+                print(f"XP to next level:\t\t{badges.get('player_xp_needed_to_level_up', 0)}")
+                print(f"XP in current level:\t\t{badges.get('player_xp_needed_current_level', 0)}")
+        except Exception as exc:
+            debug_swallowed_exception("Fetching total XP (IPlayerService.GetBadges)", exc)
+
+    if FRIENDS_CHECK:
+        try:
+            reply = s_api.call("ISteamUser.GetFriendList", steamid=steamid, relationship="friend")
+            entries = reply["friendslist"]["friends"]
+            if isinstance(entries, list):
+                values["friends"] = profile_friend_ids([entry["steamid"] for entry in entries])
+        except Exception as exc:
+            debug_swallowed_exception("Fetching the friends list (ISteamUser.GetFriendList)", exc)
+        if startup:
+            friends = values.get("friends")
+            print(f"\nFriends:\t\t\t{len(friends) if friends is not None else 'N/A'}")
+
+    return {key: value for key, value in values.items() if value is not None}
+
+
+# Validate each saved observation separately, so one bad field cannot erase other usable history
+def saved_profile_value(key, record):
+    if not isinstance(record, dict) or not valid_state_timestamp(record.get("observed_at")):
+        return None
+    value = record.get("value")
+    if key == "friends":
+        return profile_friend_ids(value)
+    if key == "persona_name":
+        return (sanitize_untrusted_text(value) or None) if isinstance(value, str) else None
+    return profile_counter(value)
+
+
+# Identify only changes compared against a previous run, never assigning them an exact event time
+def add_restart_context(lines, lines_html, previous_at, observed_at):
+    if previous_at is None:
+        return
+    context = "Compared with the previous saved profile."
+    if previous_at <= observed_at:
+        context = f"Previous observation: {get_date_from_ts(previous_at)}."
+    context += " The exact change time is unknown."
+    print(context)
+    lines.append(context)
+    lines_html.append(html_text(context))
+
+
+# Keep the display name automatic and preserve the existing name_change CSV event
+def report_name_change(steamid, old, new, previous_at, observed_at, csv_file, image_url):
+    summary = f"Steam user {old} changed display name to {new}"
+    print(summary)
+    lines = [summary]
+    lines_html = [f"Steam user <b>{html_text(old)}</b> changed display name to {steam_user_html(new, steamid)}"]
+    add_restart_context(lines, lines_html, previous_at, observed_at)
+    record_profile_change(csv_file, observed_at, "name_change", old_value=old, new_value=new)
+    send_profile_alert("name", NAME_CHANGE_NOTIFICATION, summary, lines, lines_html, observed_at, image_url)
+
+
+class ProfileBaselines:
+    # A field belongs to the previous run only until this process successfully observes it
+    def __init__(self, steamid, csv_file=None, other_paths=()):
+        self.steamid = steamid
+        self.csv_file = csv_file
+        self.path = f"steam_{steamid}_profile.json"
+        self.records = {}
+        try:
+            destination = Path(self.path).resolve()
+            if any(path and Path(path).expanduser().resolve() == destination for path in (csv_file,) + other_paths):
+                raise ValueError("another file uses the profile snapshot path")
+        except (OSError, RuntimeError, ValueError) as exc:
+            self.path = None
+            print_recovery_error(exc, context="file", detail="Cannot use the profile snapshot path safely. Using memory only", label="Warning")
+        else:
+            try:
+                self._load()
+            except FileNotFoundError:
+                pass
+            except (OSError, ValueError, RecursionError) as exc:
+                print_recovery_error(exc, context="file", detail=f"Cannot load '{self.path}'. Starting with a fresh profile", label="Warning")
+        self.from_disk = set(self.records)
+
+    # Never adopt a different target's state or copy unknown fields back to disk
+    def _load(self):
+        with open(self.path, encoding="utf-8") as stream:
+            saved = json.load(stream)
+        if not isinstance(saved, dict) or type(saved.get("version")) is not int or saved["version"] != 1 or saved.get("steamid") != str(self.steamid):
+            raise ValueError("invalid profile version or target")
+        for key in ("level", "total_xp", "friends", "persona_name"):
+            if key not in saved:
+                continue
+            value = saved_profile_value(key, saved[key])
+            if value is None:
+                print_recovery_error(ValueError("invalid profile observation"), context="file", detail=f"Ignoring invalid {key} in '{self.path}'", label="Warning")
+                continue
+            self.records[key] = {"value": value, "observed_at": saved[key]["observed_at"]}
+
+    # Compare, report and then replace only successful readings, using one atomic write per batch
+    def observe(self, s_api, username, current, image_url=""):
+        if not current:
+            return False
+        observed_at = int(time.time())
+        changes, previous_times = {}, {}
+        for key, value in current.items():
+            old = self.records.get(key)
+            if old is None or old["value"] == value:
+                continue
+            if key in self.from_disk:
+                if not REPORT_CHANGES_AFTER_RESTART:
+                    continue
+                previous_times[key] = old["observed_at"]
+            changes[key] = (old["value"], value)
+
+        if "level" in changes or "total_xp" in changes:
+            report_level_xp(self.steamid, username, changes, current.get("total_xp"), previous_times, observed_at, self.csv_file, image_url)
+        if "friends" in changes:
+            before, after = changes["friends"]
+            report_friend_changes(s_api, self.steamid, username, set(before), set(after), previous_times.get("friends"), observed_at, self.csv_file, image_url)
+        if "persona_name" in changes:
+            before, after = changes["persona_name"]
+            report_name_change(self.steamid, before, after, previous_times.get("persona_name"), observed_at, self.csv_file, image_url)
+
+        self.from_disk.difference_update(current)
+        for key, value in current.items():
+            self.records[key] = {"value": value, "observed_at": observed_at}
+        if self.path:
+            try:
+                write_json_atomic(self.path, {"version": 1, "steamid": str(self.steamid), **self.records}, mode=0o600)
+            except Exception as exc:
+                # Keep the in-memory observations and retry the write at the next successful check
+                print_recovery_error(exc, context="file.unwritable", detail=f"Cannot save the profile to '{self.path}'")
+        return bool(changes)
+
+
 # Converts one HTML anchor to Discord markdown, leaving a self-labeled link bare so Discord turns it into a link itself
 def anchor_to_discord_markdown(url, inner_html):
     target = unescape(str(url or "")).strip()
@@ -6306,7 +6576,7 @@ def build_startup_summary(target=None, config_path=None, env_path=None, log_path
         StartupSummaryRow("Level/XP tracking", str(STEAM_LEVEL_XP_CHECK), concise=bool(STEAM_LEVEL_XP_CHECK)),
         StartupSummaryRow("Friends tracking", str(FRIENDS_CHECK), concise=bool(FRIENDS_CHECK)),
         StartupSummaryRow("Games tracking", str(GAMES_LIBRARY_CHECK), concise=bool(GAMES_LIBRARY_CHECK)),
-        StartupSummaryRow("Restart change reporting", str(REPORT_CHANGES_AFTER_RESTART), concise=bool(GAMES_LIBRARY_CHECK)),
+        StartupSummaryRow("Restart change reporting", str(REPORT_CHANGES_AFTER_RESTART), concise=True),
         StartupSummaryRow("Liveness output", display_time(LIVENESS_CHECK_INTERVAL) if LIVENESS_CHECK_INTERVAL else "Disabled", concise=bool(LIVENESS_CHECK_INTERVAL)),
         StartupSummaryRow("CSV output", CSV_FILE or "Disabled", concise=bool(CSV_FILE)),
         StartupSummaryRow("Profile CSV output", PROFILE_CSV_FILE or "Disabled", concise=bool(PROFILE_CSV_FILE)),
@@ -6421,10 +6691,10 @@ def get_cur_ts(ts_str=""):
 
 
 # Prints the current date/time in human readable format with separator; eg. Sun 21 Apr 2024, 15:08:45
-def print_cur_ts(ts_str=""):
+def print_cur_ts(ts_str="", observed_at=None):
     global REPORTS_PRINTED
     REPORTS_PRINTED += 1
-    print(get_cur_ts(str(ts_str)))
+    print(get_cur_ts(str(ts_str)) if observed_at is None else str(ts_str) + get_date_from_ts(observed_at))
     print("─" * HORIZONTAL_LINE)
 
 
@@ -7321,9 +7591,6 @@ def steam_monitor_user(steamid, csv_file_name, profile_csv_file_name=None):
     games_number = 0
     game_total_after_offline_counted = False
     estimated_last_activity_ts = 0  # Estimated timestamp when user was last active (used for away/snooze calculations)
-    last_steam_level = None
-    last_player_xp = None
-    last_friend_ids = None
     last_games_appids = None
     # Until one check succeeds, the baseline is still the snapshot loaded from disk
     games_observed_this_run = False
@@ -7356,7 +7623,7 @@ def steam_monitor_user(steamid, csv_file_name, profile_csv_file_name=None):
 
     try:
         raw_username = s_user["response"]["players"][0].get("personaname")
-        username = sanitize_untrusted_text(raw_username)
+        username = sanitize_untrusted_text(raw_username) if isinstance(raw_username, str) else ""
     except Exception as exc:
         print_recovery_error(exc, context="target", detail=f"Steam returned no profile for Steam64 ID {steamid}")
         sys.exit(1)
@@ -7481,45 +7748,11 @@ def steam_monitor_user(steamid, csv_file_name, profile_csv_file_name=None):
     if profile_url:
         print(f"\nProfile URL:\t\t\t{profile_url}")
 
-    # Optional level/XP snapshot at monitoring start
-    if STEAM_LEVEL_XP_CHECK:
-        s_level_displayed = False
-        try:
-            s_level = s_api.call('IPlayerService.GetSteamLevel', steamid=steamid)
-            print(f"\nSteam level:\t\t\t{s_level.get('response', {}).get('player_level', 'n/a')}")
-            s_level_displayed = True
-        except Exception as exc:
-            s_level_displayed = False
-            debug_swallowed_exception("Fetching the Steam level (IPlayerService.GetSteamLevel)", exc)
-
-        try:
-            badges = s_api.call('IPlayerService.GetBadges', steamid=steamid)
-            resp = badges.get('response', {}) if isinstance(badges, dict) else {}
-            player_xp = resp.get('player_xp', 0)
-            xp_to_level = resp.get('player_xp_needed_to_level_up', 0)
-            xp_current_level = resp.get('player_xp_needed_current_level', 0)
-            badge_count = len(resp.get('badges', []))
-
-            if not s_level_displayed:
-                print()
-            print(f"Badges earned:\t\t\t{badge_count}")
-            print(f"Total XP:\t\t\t{player_xp}")
-            print(f"XP to next level:\t\t{xp_to_level}")
-            print(f"XP in current level:\t\t{xp_current_level}")
-        except Exception as exc:
-            debug_swallowed_exception("Fetching badges and XP (IPlayerService.GetBadges)", exc)
-
-    # Optional friends snapshot at monitoring start
-    if FRIENDS_CHECK:
-        try:
-            friends = s_api.call('ISteamUser.GetFriendList', steamid=steamid, relationship='friend')
-            friend_entries = friends.get('friendslist', {}).get('friends', []) if isinstance(friends, dict) else []
-            n_friends = len(friend_entries)
-            print(f"\nFriends:\t\t\t{n_friends}")
-        except Exception as exc:
-            # Gracefully indicate that friends data is not accessible (privacy or API limitations)
-            print(f"\nFriends:\t\t\tN/A")
-            debug_swallowed_exception("Fetching the friends list (ISteamUser.GetFriendList)", exc)
+    # Reuse the summary readings for the first comparison, even if one feature is unavailable
+    log_path = build_log_path(ST_LOGFILE, FILE_SUFFIX or str(steamid)) if ST_LOGFILE and not DISABLE_LOGGING else None
+    profile = ProfileBaselines(steamid, profile_csv_file_name, (steam_last_status_file, csv_file_name, log_path, CLI_CONFIG_PATH, DOTENV_FILE))
+    profile_values = fetch_profile_values(s_api, steamid, username, startup=True)
+    profile.observe(s_api, username, profile_values, avatar_url)
 
     # Optional games library snapshot at monitoring start
     if GAMES_LIBRARY_CHECK:
@@ -7618,9 +7851,6 @@ def steam_monitor_user(steamid, csv_file_name, profile_csv_file_name=None):
     while True:
         check_count += 1
         reports_before_check = REPORTS_PRINTED
-        current_steam_level = None
-        current_player_xp = None
-        current_friend_ids = None
         current_games_count = None
         current_games_appids = None
         current_username = None
@@ -7633,35 +7863,12 @@ def steam_monitor_user(steamid, csv_file_name, profile_csv_file_name=None):
             status = int(s_user["response"]["players"][0]["personastate"])
             gameid = s_user["response"]["players"][0].get("gameid")
             gamename = sanitize_untrusted_text(s_user["response"]["players"][0].get("gameextrainfo", ""))
-            current_username = sanitize_untrusted_text(s_user["response"]["players"][0].get("personaname"))
+            raw_username = s_user["response"]["players"][0].get("personaname")
+            current_username = sanitize_untrusted_text(raw_username) if isinstance(raw_username, str) else ""
             current_avatar_url = s_user["response"]["players"][0].get("avatarfull", "") or avatar_url
             debug_print("Polling Steam", steamid=steamid, personastate=status, game=gamename or None, outcome="OK")
 
-            # Fetch Steam level and total XP if tracking is enabled
-            if STEAM_LEVEL_XP_CHECK:
-                try:
-                    s_level = s_api.call('IPlayerService.GetSteamLevel', steamid=steamid)
-                    current_steam_level = s_level.get('response', {}).get('player_level')
-                except Exception as exc:
-                    current_steam_level = None
-                    debug_swallowed_exception("Fetching Steam level (IPlayerService.GetSteamLevel)", exc)
-
-                try:
-                    badges = s_api.call('IPlayerService.GetBadges', steamid=steamid)
-                    current_player_xp = badges.get('response', {}).get('player_xp')
-                except Exception as exc:
-                    current_player_xp = None
-                    debug_swallowed_exception("Fetching total XP (IPlayerService.GetBadges)", exc)
-
-            # Fetch friends list when tracking is enabled
-            if FRIENDS_CHECK:
-                try:
-                    friends = s_api.call('ISteamUser.GetFriendList', steamid=steamid, relationship='friend')
-                    friend_entries = friends.get('friendslist', {}).get('friends', [])
-                    current_friend_ids = {f.get('steamid') for f in friend_entries if f.get('steamid')}
-                except Exception as exc:
-                    current_friend_ids = None
-                    debug_swallowed_exception("Fetching the friends list (ISteamUser.GetFriendList)", exc)
+            profile_values = fetch_profile_values(s_api, steamid, current_username)
 
             # Fetch games library (minimal: count + appids only) when tracking is enabled
             if GAMES_LIBRARY_CHECK:
@@ -7749,9 +7956,9 @@ def steam_monitor_user(steamid, csv_file_name, profile_csv_file_name=None):
 
         # A tracked feature that returned nothing cannot raise its alert, which is invisible without these lines
         unavailable_features = {}
-        if STEAM_LEVEL_XP_CHECK and (current_steam_level is None or current_player_xp is None):
-            unavailable_features["level_xp"] = ("Steam level or total XP is unavailable, so level and XP alerts cannot fire", "Steam level and total XP are available again, so level and XP alerts can fire")
-        if FRIENDS_CHECK and current_friend_ids is None:
+        if STEAM_LEVEL_XP_CHECK and ("level" not in profile_values or "total_xp" not in profile_values):
+            unavailable_features["level_xp"] = ("Steam level or total XP is unavailable, so alerts for the missing value cannot fire", "Steam level and total XP are available again, so level and XP alerts can fire")
+        if FRIENDS_CHECK and "friends" not in profile_values:
             unavailable_features["friends"] = ("The friends list is unavailable, so friends alerts cannot fire", "The friends list is available again, so friends alerts can fire")
         if GAMES_LIBRARY_CHECK and current_games_count is None:
             unavailable_features["games_library"] = ("Owned-games request parameters are incompatible, so games library alerts cannot fire" if games_parameter_error_reported else "The games library is unavailable, so games library alerts cannot fire", "The games library is available again, so games library alerts can fire")
@@ -7936,217 +8143,8 @@ def steam_monitor_user(steamid, csv_file_name, profile_csv_file_name=None):
             game_ts_old = game_ts
             print_cur_ts("Timestamp:\t\t\t")
 
-        # Steam level changed
-        if STEAM_LEVEL_XP_CHECK and current_steam_level is not None:
-            try:
-                level_int = int(current_steam_level)
-            except (TypeError, ValueError):
-                level_int = None
-            try:
-                last_level_int = int(last_steam_level) if last_steam_level is not None else None
-            except (TypeError, ValueError):
-                last_level_int = None
-
-            if last_level_int is not None and level_int is not None and level_int != last_level_int:
-                delta = level_int - last_level_int
-                direction = "increased" if delta > 0 else "decreased"
-                print(f"Steam user {username} level {direction} from {last_level_int} to {level_int} (delta {delta})")
-                # The fragment carries its own line break, so an unavailable XP value leaves no empty line behind
-                xp_info_line = ""
-                xp_info_line_html = ""
-                if current_player_xp is not None:
-                    try:
-                        xp_int_for_level = int(current_player_xp)
-                        xp_info_line = f"\nTotal XP after level change: {xp_int_for_level}"
-                        xp_info_line_html = f"<br>Total XP after level change: <b>{xp_int_for_level}</b>"
-                    except (TypeError, ValueError):
-                        pass
-                if profile_csv_file_name:
-                    try:
-                        write_profile_csv_entry(profile_csv_file_name, date=datetime.fromtimestamp(int(time.time())), event="steam_level_change", old_value=last_level_int, new_value=level_int, delta=delta,)
-                    except Exception as e:
-                        print_recovery_error(e, context="file.unwritable")
-
-                if STEAM_LEVEL_XP_NOTIFICATION or webhook_event_enabled("level_xp"):
-                    m_subject = f"Steam user {username} level changed to {level_int}"
-                    m_body = (
-                        f"Steam user {username} level {direction} from {last_level_int} to {level_int} (delta {delta})"
-                        f"{xp_info_line}"
-                        f"{get_cur_ts(nl_ch + nl_ch + 'Timestamp: ')}"
-                    )
-                    m_body_html = html_email_body(
-                        f"Steam user {steam_user_html(username, steamid)} level <b>{html_text(direction)}</b> from <b>{last_level_int}</b> to <b>{level_int}</b> (delta <b>{delta}</b>)"
-                        f"{xp_info_line_html}"
-                        f"{get_cur_ts('<br><br>Timestamp: ')}"
-                    )
-                    send_notification_channels("level_xp", m_subject, m_body, m_body_html, email_enabled=STEAM_LEVEL_XP_NOTIFICATION, image_url=current_avatar_url)
-
-                print_cur_ts("Timestamp:\t\t\t")
-
-            if level_int is not None:
-                last_steam_level = level_int
-
-        # Total XP changed
-        if STEAM_LEVEL_XP_CHECK and current_player_xp is not None:
-            try:
-                xp_int = int(current_player_xp)
-            except (TypeError, ValueError):
-                xp_int = None
-            try:
-                last_xp_int = int(last_player_xp) if last_player_xp is not None else None
-            except (TypeError, ValueError):
-                last_xp_int = None
-
-            if last_xp_int is not None and xp_int is not None and xp_int != last_xp_int:
-                delta = xp_int - last_xp_int
-                direction = "increased" if delta > 0 else "decreased"
-                print(f"Steam user {username} total XP {direction} from {last_xp_int} to {xp_int} (delta {delta})")
-
-                if profile_csv_file_name:
-                    try:
-                        write_profile_csv_entry(profile_csv_file_name, date=datetime.fromtimestamp(int(time.time())), event="total_xp_change", old_value=last_xp_int, new_value=xp_int, delta=delta,)
-                    except Exception as e:
-                        print_recovery_error(e, context="file.unwritable")
-
-                if STEAM_LEVEL_XP_NOTIFICATION or webhook_event_enabled("level_xp"):
-                    m_subject = f"Steam user {username} total XP changed to {xp_int}"
-                    m_body = (
-                        f"Steam user {username} total XP {direction} from {last_xp_int} to {xp_int} (delta {delta})"
-                        f"{get_cur_ts(nl_ch + nl_ch + 'Timestamp: ')}"
-                    )
-                    m_body_html = html_email_body(
-                        f"Steam user {steam_user_html(username, steamid)} total XP <b>{html_text(direction)}</b> from <b>{last_xp_int}</b> to <b>{xp_int}</b> (delta <b>{delta}</b>)"
-                        f"{get_cur_ts('<br><br>Timestamp: ')}"
-                    )
-                    send_notification_channels("level_xp", m_subject, m_body, m_body_html, email_enabled=STEAM_LEVEL_XP_NOTIFICATION, image_url=current_avatar_url)
-
-                print_cur_ts("Timestamp:\t\t\t")
-
-            if xp_int is not None:
-                last_player_xp = xp_int
-
-        # Friends list changed
-        if FRIENDS_CHECK and current_friend_ids is not None:
-            if last_friend_ids is None:
-                # Initialize baseline without treating it as a change
-                last_friend_ids = current_friend_ids
-            else:
-                added_ids = current_friend_ids - last_friend_ids
-                removed_ids = last_friend_ids - current_friend_ids
-
-                if added_ids or removed_ids:
-                    old_count = len(last_friend_ids)
-                    new_count = len(current_friend_ids)
-                    delta = new_count - old_count
-                    print(f"Steam user {username} friends count changed from {old_count} to {new_count} (delta {delta})")
-
-                    if profile_csv_file_name:
-                        try:
-                            write_profile_csv_entry(profile_csv_file_name, date=datetime.fromtimestamp(int(time.time())), event="friends_count_change", old_value=old_count, new_value=new_count, delta=delta,)
-                        except Exception as e:
-                            print_recovery_error(e, context="file.unwritable")
-
-                    added_details = []
-                    removed_details = []
-                    added_details_html = []
-                    removed_details_html = []
-
-                    # Defined and called inside this iteration, so the enclosing s_api cannot change under it
-                    def _fetch_friend_summaries(id_set):
-                        if not id_set:
-                            return []
-                        summaries = []
-                        ids_list = list(id_set)
-                        chunk_size = 100
-                        for i in range(0, len(ids_list), chunk_size):
-                            chunk = ids_list[i:i + chunk_size]
-                            try:
-                                resp = s_api.call('ISteamUser.GetPlayerSummaries', steamids=",".join(chunk))  # noqa: B023
-                                players = resp.get('response', {}).get('players', [])
-                                summaries.extend(players)
-                            except Exception as exc:
-                                debug_swallowed_exception("Fetching friend details (ISteamUser.GetPlayerSummaries)", exc)
-                                continue
-                        return summaries
-
-                    added_players = []
-                    removed_players = []
-
-                    try:
-                        added_players = _fetch_friend_summaries(added_ids)
-                        added_map = {p.get('steamid'): p for p in added_players}
-                        for sid in added_ids:
-                            p = added_map.get(sid, {})
-                            persona = sanitize_untrusted_text(p.get('personaname') or "")
-                            real = sanitize_untrusted_text(p.get('realname') or "")
-                            if profile_csv_file_name:
-                                try:
-                                    write_profile_csv_entry(profile_csv_file_name, date=datetime.fromtimestamp(int(time.time())), event="friend_added", friend_steamid=sid, friend_persona=persona, friend_realname=real,)
-                                except Exception as e:
-                                    print_recovery_error(e, context="file.unwritable")
-                            if real:
-                                added_details.append(f"- {persona} ({real}) [{sid}]")
-                            else:
-                                added_details.append(f"- {persona or sid} [{sid}]")
-                            added_details_html.append(steam_friend_line_html(persona, real, sid))
-                    except Exception as exc:
-                        debug_swallowed_exception("Building the added friends detail list", exc)
-
-                    try:
-                        removed_players = _fetch_friend_summaries(removed_ids)
-                        removed_map = {p.get('steamid'): p for p in removed_players}
-                        for sid in removed_ids:
-                            p = removed_map.get(sid, {})
-                            persona = sanitize_untrusted_text(p.get('personaname') or "")
-                            real = sanitize_untrusted_text(p.get('realname') or "")
-                            if profile_csv_file_name:
-                                try:
-                                    write_profile_csv_entry(profile_csv_file_name, date=datetime.fromtimestamp(int(time.time())), event="friend_removed", friend_steamid=sid, friend_persona=persona, friend_realname=real,)
-                                except Exception as e:
-                                    print_recovery_error(e, context="file.unwritable")
-                            if real:
-                                removed_details.append(f"- {persona} ({real}) [{sid}]")
-                            else:
-                                removed_details.append(f"- {persona or sid} [{sid}]")
-                            removed_details_html.append(steam_friend_line_html(persona, real, sid))
-                    except Exception as exc:
-                        debug_swallowed_exception("Building the removed friends detail list", exc)
-
-                    if added_details:
-                        print("New friends added:")
-                        for line in added_details:
-                            print(line)
-                    if removed_details:
-                        print("Friends removed:")
-                        for line in removed_details:
-                            print(line)
-
-                    if FRIENDS_NOTIFICATION or webhook_event_enabled("friends"):
-                        m_subject_friends = f"Steam user {username} friends list changed (now {new_count})"
-                        body_lines = [
-                            f"Steam user {username} friends count changed from {old_count} to {new_count} (delta {delta})",
-                        ]
-                        body_lines_html = [
-                            f"Steam user {steam_user_html(username, steamid)} friends count changed from <b>{old_count}</b> to <b>{new_count}</b> (delta <b>{delta}</b>)",
-                        ]
-                        if added_details:
-                            body_lines.append("\nNew friends added:")
-                            body_lines.extend(added_details)
-                            body_lines_html.append("<br><b>New friends added:</b>")
-                            body_lines_html.extend(added_details_html)
-                        if removed_details:
-                            body_lines.append("\nFriends removed:")
-                            body_lines.extend(removed_details)
-                            body_lines_html.append("<br><b>Friends removed:</b>")
-                            body_lines_html.extend(removed_details_html)
-                        m_body_friends = "\n".join(body_lines) + get_cur_ts(nl_ch + nl_ch + "Timestamp: ")
-                        m_body_friends_html = html_email_body("<br>".join(body_lines_html) + get_cur_ts("<br><br>Timestamp: "))
-                        send_notification_channels("friends", m_subject_friends, m_body_friends, m_body_friends_html, email_enabled=FRIENDS_NOTIFICATION, image_url=current_avatar_url)
-
-                    print_cur_ts("Timestamp:\t\t\t")
-
-                    alive_since = int(time.time())
-                    last_friend_ids = current_friend_ids
+        if profile.observe(s_api, username or current_username, profile_values, current_avatar_url):
+            alive_since = int(time.time())
 
         # Startup and polling share one rule for a successful check. A failed check never reaches this path
         if GAMES_LIBRARY_CHECK and current_games_count is not None and current_games_appids is not None:
@@ -8156,27 +8154,7 @@ def steam_monitor_user(steamid, csv_file_name, profile_csv_file_name=None):
             if games_changed:
                 alive_since = int(time.time())
 
-        # Display (persona) name changed
         if current_username and current_username != username:
-            old_name = username
-            new_name = current_username
-            print(f"Steam user {old_name} changed display name to {new_name}")
-
-            if profile_csv_file_name:
-                try:
-                    write_profile_csv_entry(profile_csv_file_name, date=datetime.fromtimestamp(int(time.time())), event="name_change", old_value=old_name, new_value=new_name)
-                except Exception as e:
-                    print_recovery_error(e, context="file.unwritable")
-
-            if NAME_CHANGE_NOTIFICATION or webhook_event_enabled("name"):
-                m_subject_name = f"Steam user {old_name} changed display name to {new_name}"
-                m_body_name = f"Steam user {old_name} changed display name to {new_name}{get_cur_ts(nl_ch + nl_ch + 'Timestamp: ')}"
-                m_body_name_html = html_email_body(f"Steam user <b>{html_text(old_name)}</b> changed display name to {steam_user_html(new_name, steamid)}{get_cur_ts('<br><br>Timestamp: ')}")
-                send_notification_channels("name", m_subject_name, m_body_name, m_body_name_html, email_enabled=NAME_CHANGE_NOTIFICATION, image_url=current_avatar_url)
-
-            print_cur_ts("Timestamp:\t\t\t")
-            alive_since = int(time.time())
-
             # Adopt the new display name for subsequent notifications and output
             username = current_username
             avatar_url = current_avatar_url
@@ -8696,7 +8674,7 @@ def main():
         dest="report_changes_after_restart",
         action="store_false",
         default=None,
-        help="Do not report games library changes made while the tool was stopped (later changes still report)"
+        help="Do not report profile or games library changes made while the tool was stopped (later changes still report)"
     )
     opts.add_argument(
         "-b", "--csv-file",

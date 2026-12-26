@@ -2,6 +2,13 @@
 
 This is a high-level summary of the most important changes.
 
+# Unreleased
+
+**Features and improvements**:
+
+- **NEW:** **Profile changes after a restart** - The first successful check reports display name changes and, when tracked, changes to Steam level, total XP and the friends list. Tracking friends saves their Steam IDs locally. Use **`--no-restart-changes`** to skip the report. See [Changes After a Restart](https://misiektoja.github.io/steam_monitor/usage/#changes-after-a-restart)
+- **IMPROVE:** **Shorter profile alerts** - Level and XP changes from the same check share one alert. Friends alerts show up to five additions and five removals. The log and profile CSV still list every change
+
 # Changes in 2.2 (11 Nov 2026)
 
 Version **2.2** reports games added or removed while the tool was stopped and fixes games library tracking after a Steam API change. It also skips alerts on unavailable channels, fixes webhook alerts with emoji in custom headers and keeps recovery and Doctor commands reusable.

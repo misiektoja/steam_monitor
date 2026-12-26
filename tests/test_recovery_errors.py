@@ -398,18 +398,21 @@ def test_a_failed_profile_csv_write_carries_the_shared_fix(restored_globals, cap
 # Verifies a failed CSV write reports through the recovery block, since the monitoring loop carries on past it
 def test_no_csv_write_failure_prints_its_own_line():
     csv_writers = {"init_csv_file", "init_profile_csv_file", "write_csv_entry", "write_profile_csv_entry"}
-    offenders = []
-    guarded = 0
-    for node in ast.walk(ast.parse(Path(monitor.__file__).read_text(encoding="utf-8"))):
-        if not isinstance(node, ast.Try) or (node.body[-1].end_lineno or node.body[0].lineno) - node.body[0].lineno > 6:
+    tree = ast.parse(Path(monitor.__file__).read_text(encoding="utf-8"))
+    # Check every call site, including those shared by several event types
+    writes = {node for node in ast.walk(tree) if isinstance(node, ast.Call) and getattr(node.func, "id", "") in csv_writers}
+    assert {call.func.id for call in writes} == csv_writers
+    guarded = set()
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Try):
             continue
-        if not any(isinstance(inner, ast.Call) and getattr(inner.func, "id", "") in csv_writers for statement in node.body for inner in ast.walk(statement)):
+        calls = writes.intersection(inner for statement in node.body for inner in ast.walk(statement))
+        if not calls:
             continue
-        guarded += 1
-        offenders.extend(f"line {statement.lineno}" for handler in node.handlers for statement in handler.body if isinstance(statement, ast.Expr) and isinstance(statement.value, ast.Call) and getattr(statement.value.func, "id", "") == "print")
-
-    assert guarded >= 11, f"only {guarded} CSV writes are guarded, so this no longer covers them"
-    assert not offenders, "CSV write failures reported outside the recovery block:\n" + "\n".join(offenders)
+        handlers = {getattr(inner.func, "id", "") for handler in node.handlers for inner in ast.walk(handler) if isinstance(inner, ast.Call)}
+        if "print_recovery_error" in handlers and "print" not in handlers:
+            guarded.update(calls)
+    assert not writes - guarded, f"Unguarded CSV writes at lines {sorted(call.lineno for call in writes - guarded)}"
 
 
 # Verifies added context does not replace the error text the rules read, which used to make every such failure unknown

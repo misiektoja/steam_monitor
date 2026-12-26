@@ -20,15 +20,15 @@ PROFILE_URL = "https://steamcommunity.com/id/testplayer/"
 AVATAR_URL = "https://avatars.steamstatic.com/test_full.jpg"
 
 FRIEND_PROFILES = {
-    "1": {"personaname": "FirstFriend", "realname": "First Person"},
-    "2": {"personaname": "SecondFriend", "realname": ""},
+    "76561198000000001": {"personaname": "FirstFriend", "realname": "First Person"},
+    "76561198000000002": {"personaname": "SecondFriend", "realname": ""},
 }
 
 APP_NAMES = {440: "Team Fortress 2", 570: "Dota 2"}
 
 
 # One monitoring cycle's worth of Steam state, so a scenario reads as the timeline it represents
-def cycle(personaname="TestPlayer", personastate=0, gameid=None, gamename="", level=42, xp=5000, friends=("1",), owned=(440,)):
+def cycle(personaname="TestPlayer", personastate=0, gameid=None, gamename="", level=42, xp=5000, friends=("76561198000000001",), owned=(440,)):
     return {"personaname": personaname, "personastate": personastate, "gameid": gameid, "gamename": gamename, "level": level, "xp": xp, "friends": tuple(friends), "owned": tuple(owned)}
 
 
@@ -43,9 +43,9 @@ SCENARIO = [
     cycle(personastate=4),
     cycle(personastate=0, owned=(440, 570)),
     cycle(level=43, xp=5400),
-    cycle(level=43, xp=5400, friends=("1", "2")),
-    cycle(level=43, xp=5400, friends=("2",)),
-    cycle(personaname="RenamedPlayer", level=43, xp=5400, friends=("2",)),
+    cycle(level=43, xp=5400, friends=("76561198000000001", "76561198000000002")),
+    cycle(level=43, xp=5400, friends=("76561198000000002",)),
+    cycle(personaname="RenamedPlayer", level=43, xp=5400, friends=("76561198000000002",)),
 ]
 
 
@@ -404,6 +404,31 @@ def test_a_level_alert_without_xp_has_no_empty_line(tmp_path, monkeypatch, capsy
         assert "\n\n\n" not in alert["body"]
         assert "<br><br><br>" not in alert["body_html"]
         assert not structural_diff(alert["body"], alert["body_html"])
+
+
+# One batched alert samples both directions in Steam ID order, while the local output keeps every friend
+def test_large_friend_change_keeps_full_logs_and_bounds_both_bodies(tmp_path, monkeypatch, capsys):
+    before = [str(76561198000000000 + i) for i in range(7)]
+    after = [str(76561198000000100 + i) for i in range(6)]
+    alerts = capture_alerts(tmp_path, monkeypatch, [cycle(friends=before)] * 2 + [cycle(friends=reversed(after))])
+    output = capsys.readouterr().out
+    alert, = [item for item in alerts if item["type"] == "friends"]
+    body = alert["body"]
+    assert "7 total, 2 omitted" in body and "6 total, 1 omitted" in body
+    for ids in (before, after):
+        assert all(sid in output for sid in ids)
+        assert [sid for sid in ids if sid in body] == ids[:5]
+        assert body.index(ids[0]) < body.index(ids[4])
+    assert not structural_diff(body, alert["body_html"])
+
+
+# The level and XP flags govern one notification even when both counters move in the same check
+def test_level_and_xp_share_one_alert(tmp_path, monkeypatch):
+    alerts = capture_alerts(tmp_path, monkeypatch, [cycle(), cycle(), cycle(level=43, xp=5400)])
+    alert, = [item for item in alerts if item["type"] == "level_xp"]
+    assert "level increased from 42 to 43" in alert["body"]
+    assert "total XP increased from 5000 to 5400" in alert["body"]
+    assert not structural_diff(alert["body"], alert["body_html"])
 
 
 # Writes the captured alerts as JSON when PREVIEW_ALERTS_JSON names a destination, so a preview tool can render them

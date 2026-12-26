@@ -378,3 +378,90 @@ def test_refusing_to_replace_a_config_without_a_terminal_raises_its_own_error(tm
         monitor.write_generated_config(destination, "SMTP_PORT = 465\n", interactive=False)
 
     assert destination.read_text(encoding="utf-8") == "SMTP_PORT = 587\n"
+
+
+# A missing or unreadable file should cost only the previous observation, never the run
+@pytest.mark.parametrize("data", ["{", "null", "[]", '{"version": 1}', '{"version": false}', '{"version": 2, "steamid": "76561198000000000"}', '{"version": 1, "steamid": "76561198000000001"}'])
+def test_bad_profile_header_starts_fresh(tmp_path, monkeypatch, capsys, data):
+    monkeypatch.chdir(tmp_path)
+    path = tmp_path / "steam_76561198000000000_profile.json"
+    path.write_text(data, encoding="utf-8")
+    profile = monitor.ProfileBaselines(76561198000000000)
+    assert not profile.records and "Warning" in capsys.readouterr().out
+    assert not profile.observe(None, "New", {"persona_name": "New"})
+    saved = json.loads(path.read_text(encoding="utf-8"))
+    assert saved["steamid"] == "76561198000000000" and saved["version"] == 1
+    assert saved["persona_name"]["value"] == "New"
+    if os.name == "posix":
+        assert stat.S_IMODE(path.stat().st_mode) == 0o600
+
+
+# Invalid fields must not discard valid zero values, retain unknown private data or generate changes
+def test_saved_profile_validates_each_field(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    path = tmp_path / "steam_76561198000000000_profile.json"
+    saved = {
+        "version": 1, "steamid": "76561198000000000",
+        "level": {"value": 0, "observed_at": 1, "extra": "unused"},
+        "total_xp": {"value": 10, "observed_at": float("inf")},
+        "friends": {"value": ["76561198000000001", None], "observed_at": 2},
+        "persona_name": {"value": "\033[31mName\n", "observed_at": 3},
+        "unknown": "unused",
+    }
+    path.write_text(json.dumps(saved), encoding="utf-8")
+    profile = monitor.ProfileBaselines(76561198000000000)
+    assert "Warning" in capsys.readouterr().out
+    assert profile.records == {"level": {"value": 0, "observed_at": 1}, "persona_name": {"value": "Name", "observed_at": 3}}
+    assert not profile.observe(None, "Name", {"total_xp": 0, "friends": []})
+    assert "unused" not in path.read_text(encoding="utf-8")
+    assert profile.records["level"]["observed_at"] == 1
+
+
+# Neither an unavailable field nor an invalid numeric conversion should appear as a zero
+@pytest.mark.parametrize("value", [None, False, -1, 1.5, "0.5", [], {}, float("nan"), 2 ** 80])
+def test_profile_counter_rejects_invalid_values(value):
+    assert monitor.profile_counter(value) is None
+
+
+# Friend changes require exact identities, not just a count or whatever part of the reply was usable
+def test_profile_friends_require_complete_ids():
+    first, second = "76561198000000001", "76561198000000002"
+    assert monitor.profile_friend_ids([second, first, second]) == [first, second]
+    assert monitor.profile_friend_ids([]) == []
+    for invalid in (None, {}, "", [first, ""], [first, "123"], [first, "x" * 17], [first, True]):
+        assert monitor.profile_friend_ids(invalid) is None
+
+
+# A collision with an existing destination must never replace its contents with the snapshot
+def test_profile_state_leaves_other_destinations_intact(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    path = tmp_path / "steam_76561198000000000_profile.json"
+    path.write_bytes(b"existing history")
+    profile = monitor.ProfileBaselines(76561198000000000, other_paths=(path,))
+    assert not profile.observe(None, "New", {"persona_name": "New"})
+    assert "Warning" in capsys.readouterr().out and path.read_bytes() == b"existing history"
+
+
+# A failed replace preserves the previous file. The next check retries without replaying the event
+def test_profile_atomic_retry_keeps_in_memory_progress(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(monitor, "WEBHOOK_ENABLED", False)
+    monkeypatch.setattr(monitor, "NAME_CHANGE_NOTIFICATION", False)
+    profile = monitor.ProfileBaselines(76561198000000000)
+    path = tmp_path / profile.path
+    assert not profile.observe(None, "Old", {"persona_name": "Old"})
+    original = path.read_bytes()
+
+    # Simulate an unavailable filesystem exactly at the atomic replacement
+    def fail_replace(*args):
+        raise OSError("read-only")
+
+    with monkeypatch.context() as failure:
+        failure.setattr(monitor.os, "replace", fail_replace)
+        assert profile.observe(None, "New", {"persona_name": "New"})
+    assert path.read_bytes() == original and not list(tmp_path.glob(".*.tmp"))
+    assert not profile.observe(None, "New", {})
+    assert path.read_bytes() == original
+    assert not profile.observe(None, "New", {"persona_name": "New"})
+    assert capsys.readouterr().out.count("changed display name") == 1
+    assert json.loads(path.read_text(encoding="utf-8"))["persona_name"]["value"] == "New"

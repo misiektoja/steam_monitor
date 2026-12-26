@@ -132,11 +132,12 @@ def test_restart_reporting_uses_existing_boolean_validation(monkeypatch, invalid
     assert any("REPORT_CHANGES_AFTER_RESTART must be True or False" in error for error in monitor.runtime_boolean_errors())
 
 
-# Startup exposes the effective switch immediately beside the feature whose stopped-period changes it controls.
+# Name checks are automatic, so restart reporting matters even without games tracking.
+@pytest.mark.parametrize("games", [False, True])
 @pytest.mark.parametrize("selected", [False, True])
-def test_restart_reporting_summary_row_follows_games_tracking(monkeypatch, selected):
+def test_restart_reporting_summary_row_follows_games_tracking(monkeypatch, selected, games):
     monkeypatch.setattr(monitor, "REPORT_CHANGES_AFTER_RESTART", selected)
-    monkeypatch.setattr(monitor, "GAMES_LIBRARY_CHECK", True)
+    monkeypatch.setattr(monitor, "GAMES_LIBRARY_CHECK", games)
     rows = monitor.build_startup_summary(target="76561198000000000")
     labels = [row.label for row in rows]
     index = labels.index("Games tracking") + 1

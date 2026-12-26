@@ -212,3 +212,7 @@ tmp/
 # macOS metadata
 .DS_Store
 *.DS_Store
+
+# Generated profile snapshots can include friend IDs
+steam_*_profile.json
+.steam_*_profile.json.*.tmp
