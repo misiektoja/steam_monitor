@@ -76,7 +76,7 @@ class FakeSteamWebAPI:
         if endpoint == "IPlayerService.GetBadges":
             return {"response": {"player_xp": 5000, "player_xp_needed_to_level_up": 100, "player_xp_needed_current_level": 4900, "badges": []}}
         if endpoint == "ISteamUser.GetFriendList":
-            return {"friendslist": {"friends": [{"steamid": "1", "friend_since": 1600000000}]}}
+            return {"friendslist": {"friends": [{"steamid": "76561198000000001", "friend_since": 1600000000}]}}
         if endpoint == "IPlayerService.GetOwnedGames":
             return {"response": {"games": [{"appid": 440}]}}
         if endpoint == "ISteamUser.GetPlayerBans":
@@ -147,7 +147,7 @@ def test_a_failing_level_lookup_names_its_endpoint(tmp_path, monkeypatch, capsys
 
     output = capsys.readouterr().out
     assert "Fetching the Steam level (IPlayerService.GetSteamLevel): outcome=failed, error=RuntimeError" in output
-    assert "Steam level or total XP is unavailable, so level and XP alerts cannot fire" in output
+    assert "Steam level or total XP is unavailable, so alerts for the missing value cannot fire" in output
 
 
 # Verifies a failing friends lookup names the endpoint and says the alert cannot fire
@@ -174,7 +174,7 @@ def test_a_failing_badges_lookup_names_its_endpoint(tmp_path, monkeypatch, capsy
 
     output = capsys.readouterr().out
     assert "Fetching total XP (IPlayerService.GetBadges): outcome=failed, error=RuntimeError" in output
-    assert "Steam level or total XP is unavailable, so level and XP alerts cannot fire" in output
+    assert "Steam level or total XP is unavailable, so alerts for the missing value cannot fire" in output
 
 
 # Verifies a verbose notice closes with the shared timestamp trailer instead of floating between blocks

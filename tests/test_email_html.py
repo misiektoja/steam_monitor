@@ -20,15 +20,15 @@ PROFILE_URL = "https://steamcommunity.com/id/testplayer/"
 AVATAR_URL = "https://avatars.steamstatic.com/test_full.jpg"
 
 FRIEND_PROFILES = {
-    "1": {"personaname": "FirstFriend", "realname": "First Person"},
-    "2": {"personaname": "SecondFriend", "realname": ""},
+    "76561198000000001": {"personaname": "FirstFriend", "realname": "First Person"},
+    "76561198000000002": {"personaname": "SecondFriend", "realname": ""},
 }
 
 APP_NAMES = {440: "Team Fortress 2", 570: "Dota 2"}
 
 
 # One monitoring cycle's worth of Steam state, so a scenario reads as the timeline it represents
-def cycle(personaname="TestPlayer", personastate=0, gameid=None, gamename="", level=42, xp=5000, friends=("1",), owned=(440,)):
+def cycle(personaname="TestPlayer", personastate=0, gameid=None, gamename="", level=42, xp=5000, friends=("76561198000000001",), owned=(440,)):
     return {"personaname": personaname, "personastate": personastate, "gameid": gameid, "gamename": gamename, "level": level, "xp": xp, "friends": tuple(friends), "owned": tuple(owned)}
 
 
@@ -43,9 +43,9 @@ SCENARIO = [
     cycle(personastate=4),
     cycle(personastate=0, owned=(440, 570)),
     cycle(level=43, xp=5400),
-    cycle(level=43, xp=5400, friends=("1", "2")),
-    cycle(level=43, xp=5400, friends=("2",)),
-    cycle(personaname="RenamedPlayer", level=43, xp=5400, friends=("2",)),
+    cycle(level=43, xp=5400, friends=("76561198000000001", "76561198000000002")),
+    cycle(level=43, xp=5400, friends=("76561198000000002",)),
+    cycle(personaname="RenamedPlayer", level=43, xp=5400, friends=("76561198000000002",)),
 ]
 
 
